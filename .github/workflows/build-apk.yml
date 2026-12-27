@@ -1,0 +1,183 @@
+name: Build MISKAT WIRE APK v4.5 (Release)
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      server_url:
+        description: 'Live published MISKAT WIRE URL (copy after clicking Publish!)'
+        required: true
+        default: 'https://mishkat-bd-8900.ai.studio'
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Setup Java 17 (Capacitor 6)
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Verify pre-installed Android SDK
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          SDKMGR="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          if [ -x "$SDKMGR" ]; then
+            yes | "$SDKMGR" --licenses > /dev/null 2>&1 || true
+            "$SDKMGR" "platform-tools" "platforms;android-34" "build-tools;34.0.0" || true
+          fi
+
+      - name: Check live server URL health
+        env:
+          SERVER_URL: ${{ github.event.inputs.server_url || 'https://mishkat-bd-8900.ai.studio' }}
+        run: |
+          STATUS=$(curl -sS -o /dev/null -w "%{http_code}" --max-time 10 "$SERVER_URL" || echo "000")
+          echo "Live server $SERVER_URL returned HTTP $STATUS"
+          if [ "$STATUS" = "404" ] || [ "$STATUS" = "000" ]; then
+            echo "::warning::Server URL $SERVER_URL returned HTTP $STATUS. Please click Publish in AI Studio and pass the live published URL!"
+          fi
+
+      - name: Install app dependencies
+        run: npm install --legacy-peer-deps
+
+      - name: Build web assets (dist)
+        run: npm run build
+
+      - name: Inject live server URL into Capacitor config
+        env:
+          SERVER_URL: ${{ github.event.inputs.server_url || 'https://mishkat-bd-8900.ai.studio' }}
+        run: |
+          node -e "
+            const fs = require('fs');
+            const cfg = JSON.parse(fs.readFileSync('capacitor.config.json', 'utf8'));
+            const url = (process.env.SERVER_URL || '').trim().replace(/\/+$/, '');
+            if (url) {
+              cfg.server = {
+                ...cfg.server,
+                url,
+                androidScheme: 'https',
+                cleartext: url.startsWith('http://'),
+                allowNavigation: ['*']
+              };
+            }
+            fs.writeFileSync('capacitor.config.json', JSON.stringify(cfg, null, 2));
+            console.log('Configured Capacitor server.url =', cfg.server.url);
+          "
+
+      - name: Install Capacitor CLI, Android, App & Push plugins
+        run: |
+          npm install --legacy-peer-deps --no-save @capacitor/core@6 @capacitor/cli@6 @capacitor/android@6 @capacitor/app@6 @capacitor/push-notifications@6
+          rm -rf android
+          npx cap add android
+
+      - name: Copy google-services.json if provided in GitHub Secrets
+        env:
+          GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
+        run: |
+          if [ -n "$GOOGLE_SERVICES_JSON" ]; then
+            printf '%s' "$GOOGLE_SERVICES_JSON" > android/app/google-services.json
+            echo "Saved android/app/google-services.json"
+          else
+            echo "No GOOGLE_SERVICES_JSON secret set (skipping optional FCM config)"
+          fi
+
+      - name: Prepare Release Signing Keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          KS_PATH="${RUNNER_TEMP}/miskat-release.keystore"
+          if [ -n "$KEYSTORE_BASE64" ] && [ -n "$KEYSTORE_PASSWORD" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASSWORD" ]; then
+            printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$KS_PATH"
+            echo "MW_KEYSTORE_PATH=$KS_PATH" >> "$GITHUB_ENV"
+            echo "MW_KEYSTORE_PASSWORD=$KEYSTORE_PASSWORD" >> "$GITHUB_ENV"
+            echo "MW_KEY_ALIAS=$KEY_ALIAS" >> "$GITHUB_ENV"
+            echo "MW_KEY_PASSWORD=$KEY_PASSWORD" >> "$GITHUB_ENV"
+            echo "Using repository release signing keystore from GitHub Secrets"
+          else
+            RAND_PASS="$(openssl rand -hex 24)"
+            keytool -genkeypair -v \
+              -keystore "$KS_PATH" \
+              -alias "miskatwire" \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass "$RAND_PASS" -keypass "$RAND_PASS" \
+              -dname "CN=MISKAT WIRE, OU=Mobile, O=MISKAT WIRE, L=Dhaka, S=Dhaka, C=BD"
+            echo "::add-mask::$RAND_PASS"
+            echo "MW_KEYSTORE_PATH=$KS_PATH" >> "$GITHUB_ENV"
+            echo "MW_KEYSTORE_PASSWORD=$RAND_PASS" >> "$GITHUB_ENV"
+            echo "MW_KEY_ALIAS=miskatwire" >> "$GITHUB_ENV"
+            echo "MW_KEY_PASSWORD=$RAND_PASS" >> "$GITHUB_ENV"
+            echo "::warning::Generated ephemeral release signing keystore because KEYSTORE_BASE64 secrets are not set. Save a permanent keystore in GitHub Secrets so future APK updates can install over this build."
+          fi
+
+      - name: Patch Android v4.5 (chat privacy isolation, durable persistence, black-screen recovery, BD SIM, Ludo, TikTok, biometric)
+        env:
+          GITHUB_RUN_NUMBER: ${{ github.run_number }}
+        run: node apk-build/patch-android.mjs
+
+      - name: Copy high-res Android launcher & adaptive icons
+        run: |
+          if [ -d apk-build/android-icons ]; then
+            cp -rf apk-build/android-icons/* android/app/src/main/res/
+            echo "Copied all density mipmap icons and adaptive icon XMLs"
+          elif [ -f public/pwa-512x512.png ]; then
+            for dir in android/app/src/main/res/mipmap-mdpi android/app/src/main/res/mipmap-hdpi android/app/src/main/res/mipmap-xhdpi android/app/src/main/res/mipmap-xxhdpi android/app/src/main/res/mipmap-xxxhdpi; do
+              mkdir -p "$dir"
+              cp public/pwa-512x512.png "$dir/ic_launcher.png"
+              cp public/pwa-512x512.png "$dir/ic_launcher_round.png"
+            done
+          fi
+
+      - name: Sync Capacitor Android project
+        run: |
+          npx cap sync android
+          echo "sdk.dir=${ANDROID_HOME}" > android/local.properties
+
+      - name: Build Signed Android Release APK
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleRelease --no-daemon
+
+      - name: Verify APK signature and rename output
+        run: |
+          mkdir -p apk-out
+          RAW_APK="android/app/build/outputs/apk/release/app-release.apk"
+          if [ ! -f "$RAW_APK" ]; then
+            echo "ERROR: Release APK not found at $RAW_APK"
+            exit 1
+          fi
+          APKSIGNER=$(find "${ANDROID_HOME}/build-tools" -name "apksigner" | sort -V | tail -n 1 || true)
+          if [ -n "$APKSIGNER" ]; then
+            "$APKSIGNER" verify --verbose "$RAW_APK"
+          fi
+          cp "$RAW_APK" apk-out/MISKAT-WIRE-v4.5-release.apk
+          ls -lh apk-out/MISKAT-WIRE-v4.5-release.apk
+
+      - name: Upload MISKAT-WIRE-v4.5-release.apk artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MISKAT-WIRE-v4.5-Release-APK
+          path: apk-out/MISKAT-WIRE-v4.5-release.apk
+          retention-days: 30
